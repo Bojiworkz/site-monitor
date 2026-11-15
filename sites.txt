@@ -1,0 +1,18 @@
+# One address per line. Every line is checked every 5 minutes from GitHub (outside the server).
+# A site counts as down when it does not answer with 200-399 within 20 seconds, twice in a row 30 seconds apart.
+https://bojiworkz.com/
+https://www.bojiworkz.com/
+https://bojiworkz.com/api/discovery/health
+https://dev.bojiworkz.com/
+https://danbomdesigns.com/
+https://dev.danbomdesigns.com/
+https://thelakerakers.com/
+https://dev.thelakerakers.com/
+https://okobojivintagesigns.com/
+https://dev.okobojivintagesigns.com/
+https://nauticalknowledge.org/
+https://bojibites.com/
+https://siouxcityhousing.com/
+https://gmo.bojiworkz.com/
+https://lawn.bojiworkz.com/
+https://bojidroneworkz.com/

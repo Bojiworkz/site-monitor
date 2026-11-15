@@ -1,0 +1,46 @@
+name: Check sites
+# Runs outside Jeff's server, so it still alerts when the whole server is down.
+# A failed run makes GitHub email the account owner. The run also opens (or comments on)
+# an issue labelled site-down, which emails again, and closes it when every site is back.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+  issues: write
+concurrency:
+  group: check-sites
+  cancel-in-progress: false
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - id: run
+        run: |
+          if bash check.sh; then echo "down=0" >> "$GITHUB_OUTPUT"; else echo "down=1" >> "$GITHUB_OUTPUT"; fi
+      - run: cat status.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Open or update the site-down issue
+        if: steps.run.outputs.down == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh label create site-down --color B60205 2>/dev/null || true
+          n=$(gh issue list --state open --label site-down --json number --jq '.[0].number // empty')
+          when=$(date -u +'%Y-%m-%d %H:%M UTC')
+          list=$(sed 's/^/- /' down.txt)
+          body=$(printf 'Not answering, checked from outside the server at %s:\n\n%s\n\nFull table: %s/%s/actions/runs/%s' "$when" "$list" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "Site down: $(head -1 down.txt)" --label site-down --body "$body"; fi
+      - name: Close the issue when everything is back
+        if: steps.run.outputs.down == '0'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list --state open --label site-down --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "All sites answer again ($(date -u +'%Y-%m-%d %H:%M UTC'))."
+          done
+      - name: Fail the run so GitHub emails the owner
+        if: steps.run.outputs.down == '1'
+        run: exit 1
