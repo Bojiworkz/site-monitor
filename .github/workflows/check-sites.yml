@@ -1,46 +1,93 @@
 name: Check sites
 # Runs outside Jeff's server, so it still alerts when the whole server is down.
-# A failed run makes GitHub email the account owner. The run also opens (or comments on)
-# an issue labelled site-down, which emails again, and closes it when every site is back.
+# 1. check:   one GitHub machine checks every address at the same time.
+# 2. confirm: if anything looks down, two more machines check again. The server sometimes
+#             ignores a single GitHub machine, and that must not look like an outage.
+# 3. alert:   what every machine saw is down. An issue labelled site-down opens and the run
+#             fails, so GitHub emails the account owner. If the check itself breaks, that alerts too.
 on:
   schedule:
     - cron: "*/5 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
-  issues: write
 concurrency:
   group: check-sites
   cancel-in-progress: false
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      down: ${{ steps.run.outputs.down }}
     steps:
       - uses: actions/checkout@v4
       - id: run
         run: |
           if bash check.sh; then echo "down=0" >> "$GITHUB_OUTPUT"; else echo "down=1" >> "$GITHUB_OUTPUT"; fi
-      - run: cat status.md >> "$GITHUB_STEP_SUMMARY"
-      - name: Open or update the site-down issue
-        if: steps.run.outputs.down == '1'
-        env:
-          GH_TOKEN: ${{ github.token }}
+          cat status.md >> "$GITHUB_STEP_SUMMARY"
+      - if: steps.run.outputs.down == '1'
+        uses: actions/upload-artifact@v4
+        with: { name: down-check, path: down.txt, retention-days: 7 }
+  confirm:
+    needs: check
+    if: needs.check.outputs.down == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix: { machine: [1, 2] }
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          bash check.sh || true
+          cat status.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with: { name: "down-confirm-${{ matrix.machine }}", path: down.txt, retention-days: 7 }
+  alert:
+    needs: [check, confirm]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      CHECK: ${{ needs.check.result }}
+      DOWN: ${{ needs.check.outputs.down }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: needs.check.outputs.down == '1'
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with: { path: seen }
+      - name: Decide, then open, update or close the issue
         run: |
-          gh label create site-down --color B60205 2>/dev/null || true
-          n=$(gh issue list --state open --label site-down --json number --jq '.[0].number // empty')
+          : > final.txt
+          if [ "$CHECK" != success ]; then
+            echo "The site check itself did not finish ($CHECK), so nothing is known about any site." > final.txt
+          elif [ "$DOWN" = 1 ]; then
+            if [ -f seen/down-check/down.txt ]; then
+              bash agree.sh seen/down-check/down.txt seen/down-confirm-1/down.txt seen/down-confirm-2/down.txt > final.txt
+            else
+              echo "Something looked down, but the list was lost. See the run." > final.txt
+            fi
+            if [ ! -s final.txt ]; then
+              { echo "Looked down from the first machine only; another machine reached it:"; echo; sed 's/^/- /' seen/down-check/down.txt; } >> "$GITHUB_STEP_SUMMARY"
+            fi
+          fi
           when=$(date -u +'%Y-%m-%d %H:%M UTC')
-          list=$(sed 's/^/- /' down.txt)
+          n=$(gh issue list --state open --label site-down --json number --jq '.[0].number // empty')
+          if [ ! -s final.txt ]; then
+            for i in $(gh issue list --state open --label site-down --json number --jq '.[].number'); do
+              gh issue close "$i" --comment "All sites answer again ($when)."
+            done
+            exit 0
+          fi
+          gh label create site-down --color B60205 2>/dev/null || true
+          list=$(sed 's/^/- /' final.txt)
           body=$(printf 'Not answering, checked from outside the server at %s:\n\n%s\n\nFull table: %s/%s/actions/runs/%s' "$when" "$list" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$GITHUB_RUN_ID")
-          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "Site down: $(head -1 down.txt)" --label site-down --body "$body"; fi
-      - name: Close the issue when everything is back
-        if: steps.run.outputs.down == '0'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          for n in $(gh issue list --state open --label site-down --json number --jq '.[].number'); do
-            gh issue close "$n" --comment "All sites answer again ($(date -u +'%Y-%m-%d %H:%M UTC'))."
-          done
-      - name: Fail the run so GitHub emails the owner
-        if: steps.run.outputs.down == '1'
-        run: exit 1
+          if [ -n "$n" ]; then gh issue comment "$n" --body "$body"; else gh issue create --title "Site down: $(head -1 final.txt)" --label site-down --body "$body"; fi
+          cat final.txt; exit 1   # a failed run makes GitHub email the owner
